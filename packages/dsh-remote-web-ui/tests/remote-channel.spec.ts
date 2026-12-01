@@ -338,6 +338,59 @@ describe('installRemoteChannel', () => {
   })
 })
 
+describe('installRemoteChannel navigation seat', () => {
+  /** A fake window that can host the click listener and window.open. */
+  function makeNavWindow(origin = 'https://tunnel.example.com') {
+    const state = {
+      listeners: [] as Array<{ type: string; listener: (event: unknown) => void }>,
+      opened: [] as unknown[][],
+    }
+    const window = {
+      fetch: (() => Promise.resolve(new Response('{}'))) as typeof globalThis.fetch,
+      WebSocket: class {} as unknown as typeof WebSocket,
+      location: { origin, href: `${origin}/some/page` },
+      sessionStorage: { getItem: () => null },
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        state.listeners.push({ type, listener })
+      },
+      removeEventListener(type: string, listener: (event: unknown) => void) {
+        state.listeners = state.listeners.filter(entry => entry.type !== type || entry.listener !== listener)
+      },
+      open(...args: unknown[]) {
+        state.opened.push(args)
+        return null
+      },
+    } as ChannelWindow
+    return { window, state }
+  }
+
+  /** A link element the click listener reads and rewrites. */
+  function makeLink(href: string) {
+    const attrs = new Map([['href', href]])
+    const link: Record<string, unknown> = {
+      tagName: 'A',
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      setAttribute: (name: string, value: string) => { attrs.set(name, value) },
+    }
+    link.closest = () => link
+    return { attrs, link }
+  }
+
+  it('rewrites a download link and window.open, then restores both', () => {
+    const { window, state } = makeNavWindow()
+    const restore = installRemoteChannel(window)
+    const { attrs, link } = makeLink('/sidebar/file?sessionId=s&path=%2Fx&download=1')
+    for (const entry of state.listeners) entry.listener({ target: link })
+    expect(attrs.get('href')).toBe('/remote/sidebar/file?sessionId=s&path=%2Fx&download=1')
+    window.open!('/sidebar/html/s?/preview.html')
+    expect(state.opened[0][0]).toBe('/remote/sidebar/html/s?/preview.html')
+    restore()
+    expect(state.listeners).toHaveLength(0)
+    window.open!('/sidebar/html/s?/preview.html')
+    expect(state.opened[1][0]).toBe('/sidebar/html/s?/preview.html')
+  })
+})
+
 describe('isUnpairedDenied', () => {
   it('keys off the unpaired envelope code, not every 403', async () => {
     expect(await isUnpairedDenied(new Response(UNPAIRED_ENVELOPE, { status: 403 }))).toBe(true)

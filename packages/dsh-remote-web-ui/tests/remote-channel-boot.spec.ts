@@ -48,6 +48,27 @@ interface FakeWindow {
   initSeen: Array<Record<string, any> | undefined>
   wsUrls: string[]
   response: () => Response
+  /** Captured DOM listeners, keyed by type (the navigation seat uses one). */
+  listeners: Array<{ type: string; listener: (event: unknown) => void; capture?: boolean }>
+  addEventListener(type: string, listener: (event: unknown) => void, capture?: boolean): void
+  removeEventListener(type: string, listener: (event: unknown) => void, capture?: boolean): void
+  open: (...args: unknown[]) => unknown
+  opened: unknown[][]
+  /** Fire one captured listener, the way the browser would. */
+  dispatch(type: string, event: unknown): void
+}
+
+/** A link element the click listener can read and rewrite. */
+function makeLink(href: string, shadow = false): { attrs: Map<string, string>; link: unknown } {
+  const attrs = new Map([['href', href]])
+  const link: Record<string, unknown> = {
+    tagName: 'A',
+    getAttribute: (name: string) => attrs.get(name) ?? null,
+    setAttribute: (name: string, value: string) => { attrs.set(name, value) },
+  }
+  // A click inside a shadow root: closest() stops at the boundary.
+  link.closest = shadow ? () => null : () => link
+  return { attrs, link }
 }
 
 function makeWindow(hostname = '192.168.1.20', port = '3080', protocol = 'http:'): FakeWindow {
@@ -58,6 +79,21 @@ function makeWindow(hostname = '192.168.1.20', port = '3080', protocol = 'http:'
     initSeen: [],
     wsUrls: [],
     sessionStorage: { getItem: () => null },
+    listeners: [],
+    addEventListener(type, listener, capture) {
+      win.listeners.push({ type, listener, ...(capture === undefined ? {} : { capture }) })
+    },
+    removeEventListener(type, listener) {
+      win.listeners = win.listeners.filter(entry => entry.type !== type || entry.listener !== listener)
+    },
+    opened: [],
+    open(...args: unknown[]) {
+      win.opened.push(args)
+      return null
+    },
+    dispatch(type, event) {
+      for (const entry of [...win.listeners]) if (entry.type === type) entry.listener(event)
+    },
     response: () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }),
     fetch(input: unknown, init?: unknown) {
       const raw = typeof input === 'string' || input instanceof URL ? input.toString() : (input as Request).url
@@ -225,6 +261,69 @@ describe('remote channel boot patch (issue #987)', () => {
         ? `ws://192.168.1.20:3080/remote${path}`
         : `ws://192.168.1.20:3080${path}`
       expect(called, path).toBe(expected)
+    })
+  })
+
+  // A plugin download hands the browser `<a href="/sidebar/file?…&download=1">`.
+  // That is a NAVIGATION, so the patched fetch never sees it: the request
+  // leaves on the plain path, the sibling plugin's own fence answers 403, and
+  // the browser replaces the GUI with the error body.
+  describe('top-level navigation rides the channel', () => {
+    it('rewrites the href of a download link at click time', () => {
+      // Given a paired page with the channel installed.
+      const win = makeWindow()
+      boot(win)
+      // When the user clicks a sidebar download link.
+      const { attrs, link } = makeLink('/sidebar/file?sessionId=s&path=%2Fx&download=1')
+      win.dispatch('click', { target: link })
+      // Then the default action navigates to the gated twin.
+      expect(attrs.get('href')).toBe('/remote/sidebar/file?sessionId=s&path=%2Fx&download=1')
+    })
+
+    it('finds the link through the composed path when the click lands in a shadow root', () => {
+      const win = makeWindow()
+      boot(win)
+      const { attrs, link } = makeLink('/sidebar/archive?sessionId=s&id=1', true)
+      win.dispatch('click', { target: link, composedPath: () => [link] })
+      expect(attrs.get('href')).toBe('/remote/sidebar/archive?sessionId=s&id=1')
+    })
+
+    it('leaves cross-origin, unfenced, and already-gated hrefs alone', () => {
+      const win = makeWindow()
+      boot(win)
+      const cases = [
+        'https://elsewhere.example.com/sidebar/file?download=1',
+        '/assets/index.js',
+        '/remote/sidebar/file?download=1',
+        '/api/pair/accept?pair=abc',
+      ]
+      for (const href of cases) {
+        const { attrs, link } = makeLink(href)
+        win.dispatch('click', { target: link })
+        expect(attrs.get('href'), href).toBe(href)
+      }
+    })
+
+    it('rewrites window.open and restores both seats on teardown', () => {
+      const win = makeWindow()
+      boot(win)
+      // The HTML preview opens the file in a new tab.
+      win.open('/sidebar/html/s?/preview.html')
+      expect(win.opened[0][0]).toBe('/remote/sidebar/html/s?/preview.html')
+      // Teardown puts the listener and window.open back.
+      win[REMOTE_CHANNEL_BOOT_GLOBAL]?.restore()
+      expect(win.listeners.filter(entry => entry.type === 'click')).toHaveLength(0)
+      win.open('/sidebar/html/s?/preview.html')
+      expect(win.opened[1][0]).toBe('/sidebar/html/s?/preview.html')
+    })
+
+    it('installs no navigation seat on a loopback page', () => {
+      const win = makeWindow('127.0.0.1')
+      boot(win)
+      expect(win.listeners).toHaveLength(0)
+      const { attrs, link } = makeLink('/sidebar/file?download=1')
+      win.dispatch('click', { target: link })
+      expect(attrs.get('href')).toBe('/sidebar/file?download=1')
     })
   })
 

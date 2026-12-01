@@ -163,6 +163,32 @@ export function buildRemoteChannelBootScript(rules: RemoteChannelRules = REMOTE_
     'Object.defineProperty(C.prototype,"src",{configurable:true,enumerable:d.enumerable!==false,get:d.get,set:function(v){os.call(this,rr(String(v)))}});' +
     'restores.push(function(){Object.defineProperty(C.prototype,"src",d)})}' +
     'patchSrc(w.HTMLImageElement);patchSrc(w.HTMLScriptElement);patchSrc(w.HTMLIFrameElement);' +
+    // Downloads and preview popups are NAVIGATIONS, not fetches: a plugin that
+    // hands the browser `<a href="/sidebar/file?…&download=1">` never reaches
+    // the patched fetch, so the request leaves on the plain path and the
+    // sibling plugin's own fence answers 403 — the browser then replaces the
+    // GUI with that error body. Rewrite the anchor/area href at click time
+    // (capture phase, so the default action already sees the gated path) and
+    // the URL `window.open` receives. Only the URL changes: `download`,
+    // `target`, modifier keys and middle clicks keep their own semantics.
+    'function anc(e){' +
+    'var t=e&&e.target,a=null;' +
+    'if(t&&t.closest){try{a=t.closest("a[href],area[href]")}catch(x){}}' +
+    // A click inside a shadow root: closest() stops at the boundary, so walk
+    // the composed path for the first link that carries an href.
+    'if(!a&&e&&e.composedPath){var p=e.composedPath();for(var i=0;i<p.length;i++){var n=p[i];' +
+    'if(n&&n.getAttribute&&(n.tagName==="A"||n.tagName==="AREA")&&n.getAttribute("href")!==null){a=n;break}}}' +
+    'return a}' +
+    'function onNav(e){' +
+    'var a=anc(e);if(!a)return;' +
+    'var h;try{h=a.getAttribute("href")}catch(x){return}' +
+    'if(h===null||h==="")return;' +
+    'var nx=rr(h);if(nx!==h){try{a.setAttribute("href",nx)}catch(x){}}}' +
+    'try{if(typeof w.addEventListener==="function")w.addEventListener("click",onNav,true)}catch(e){}' +
+    'var ow=w.open;' +
+    'try{if(typeof ow==="function")w.open=function(u){' +
+    'var a=[];for(var i=0;i<arguments.length;i++)a.push(arguments[i]);' +
+    'if(typeof a[0]==="string")a[0]=rr(a[0]);return ow.apply(w,a)}}catch(e){}' +
     // Background uploads must stay on the patched main-thread fetch
     // (issue #1580). Without this hook @deepseek-ai/dsh-client-file-upload
     // runs its carrier in a Web Worker, whose own globals no main-thread
@@ -191,6 +217,8 @@ export function buildRemoteChannelBootScript(rules: RemoteChannelRules = REMOTE_
     'w.WebSocket=OW;' +
     'if(OE!==undefined)w.EventSource=OE;' +
     'for(var i=0;i<restores.length;i++)restores[i]();' +
+    'try{if(typeof w.removeEventListener==="function")w.removeEventListener("click",onNav,true)}catch(e){}' +
+    'try{if(typeof ow==="function")w.open=ow}catch(e){}' +
     'try{delete w[' + seat + ']}catch(e){w[' + seat + ']=undefined}};' +
     'w[' + seat + ']=seat' +
     // The boot watchdog rides the same IIFE and skip conditions: it needs

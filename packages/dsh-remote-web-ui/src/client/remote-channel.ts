@@ -15,8 +15,9 @@
  *   loopback-only (same plane as SDK settings.*);
  * - `/api/*` (SDK methods and `/api/<plugin>/...` plugin namespaces),
  *   `/sidebar/*`, `/git/*`, and `/pet/*` ride the channel;
- * - fetch, EventSource, WebSocket, and img/script/iframe `src` are patched;
- *   everything else calls the original unchanged.
+ * - fetch, EventSource, WebSocket, img/script/iframe `src`, and top-level
+ *   navigation (an anchor/area click, `window.open`) are patched; everything
+ *   else calls the original unchanged.
  *
  * Pure helpers are exported for unit tests; `installRemoteChannel` patches
  * the given window and returns their restore.
@@ -158,6 +159,11 @@ export interface ChannelWindow {
   HTMLIFrameElement?: SrcConstructor
   location: { origin: string; href: string }
   sessionStorage?: { getItem(key: string): string | null }
+  /** Navigation seats; absent on test doubles and non-DOM hosts. */
+  addEventListener?: (type: string, listener: (event: unknown) => void, capture?: boolean) => void
+  removeEventListener?: (type: string, listener: (event: unknown) => void, capture?: boolean) => void
+  /** Same parameter list as `Window['open']`, so the real window assigns. */
+  open?: (url?: string | URL, target?: string, features?: string) => unknown
 }
 
 /** Options for {@link installRemoteChannel}. */
@@ -223,9 +229,94 @@ function patchSrcAccessor(ctor: SrcConstructor | undefined, rewrite: (value: str
   }
 }
 
+/** The element members the navigation patch reads. */
+interface AnchorLike {
+  getAttribute(name: string): string | null
+  setAttribute(name: string, value: string): void
+  closest?: (selector: string) => unknown
+}
+
+/** Whether a value is an element the patch can read and rewrite. */
+function isAnchorLike(value: unknown): value is AnchorLike {
+  if (typeof value !== 'object' || value === null) return false
+  const candidate = value as Partial<AnchorLike>
+  return typeof candidate.getAttribute === 'function' && typeof candidate.setAttribute === 'function'
+}
+
+/** The event members the navigation patch reads. */
+interface ClickLike {
+  target?: unknown
+  composedPath?: () => unknown[]
+}
+
 /**
- * Patch `fetch`, `EventSource`, `WebSocket`, and resource `src` accessors on
- * one window to route fenced traffic through the gated channel.
+ * The anchor/area one click landed on, walking the composed path for a click
+ * inside a shadow root (a plain `target.closest` stops at the shadow
+ * boundary).
+ * @param event - the click event.
+ * @returns the anchor, or undefined when the click was not on a link.
+ */
+function anchorOf(event: unknown): AnchorLike | undefined {
+  const click = event as ClickLike | null
+  const target = click?.target
+  if (isAnchorLike(target)) {
+    const found = target.closest?.('a[href],area[href]')
+    if (isAnchorLike(found)) return found
+  }
+  const path = typeof click?.composedPath === 'function' ? click.composedPath() : []
+  for (const member of path) {
+    if (!isAnchorLike(member)) continue
+    if (member.getAttribute('href') !== null) return member
+  }
+  return undefined
+}
+
+/**
+ * Route top-level navigation through the gated channel.
+ *
+ * The fetch rewrite cannot reach a download: a plugin that hands the browser
+ * `<a href="/sidebar/file?…&download=1">` starts a NAVIGATION, not a fetch, so
+ * the request leaves on the plain path where the sibling plugin's own fence
+ * refuses it (403) and the browser replaces the GUI with the error body. The
+ * same holds for `window.open` on an HTML preview. Both are patched here by
+ * rewriting the URL onto `/remote`, which the channel gate accepts with the
+ * pairing cookie every navigation carries (or the device credential).
+ *
+ * A rewritten href keeps the anchor's own semantics — `download`, `target`,
+ * modifier keys and middle clicks all still work, because only the URL
+ * changes. Paths outside the fenced families, cross-origin URLs and URLs that
+ * already ride the channel come back verbatim, so the patch is idempotent.
+ * @param window - the browser window (or a test double).
+ * @param rewrite - the shared same-origin rewrite decision.
+ * @returns a function restoring the original listener and `window.open`.
+ */
+export function installNavigationRewrite(window: ChannelWindow, rewrite: (raw: string) => string): () => void {
+  const onClick = (event: unknown): void => {
+    const anchor = anchorOf(event)
+    if (anchor === undefined) return
+    const href = anchor.getAttribute('href')
+    if (href === null || href === '') return
+    const next = rewrite(href)
+    if (next !== href) anchor.setAttribute('href', next)
+  }
+  const originalOpen = window.open
+  const patchedOpen = originalOpen === undefined
+    ? undefined
+    : function patched(url?: string | URL, target?: string, features?: string): unknown {
+      return originalOpen.call(window, typeof url === 'string' ? rewrite(url) : url, target, features)
+    }
+  window.addEventListener?.('click', onClick, true)
+  if (patchedOpen !== undefined) window.open = patchedOpen
+  return () => {
+    window.removeEventListener?.('click', onClick, true)
+    if (originalOpen !== undefined) window.open = originalOpen
+  }
+}
+
+/**
+ * Patch `fetch`, `EventSource`, `WebSocket`, resource `src` accessors, and
+ * top-level navigation on one window to route fenced traffic through the
+ * gated channel.
  * @param window - the browser window (or a test double).
  * @param options - the unpaired callback.
  * @returns a function restoring the originals.
@@ -318,6 +409,10 @@ export function installRemoteChannel(window: ChannelWindow, options: RemoteChann
     patchSrcAccessor(window.HTMLScriptElement, rewrite),
     patchSrcAccessor(window.HTMLIFrameElement, rewrite),
   ]
+  // Downloads and preview popups are NAVIGATIONS: they never reach the
+  // patched fetch, so the fenced path they name must be rewritten at the
+  // click/open seat or the sibling plugin's fence answers 403.
+  const restoreNavigation = installNavigationRewrite(window, rewrite)
 
   window.fetch = patchedFetch
   window.WebSocket = PatchedWebSocket as typeof WebSocket
@@ -342,6 +437,7 @@ export function installRemoteChannel(window: ChannelWindow, options: RemoteChann
     window.WebSocket = OriginalWebSocket
     if (OriginalEventSource !== undefined) window.EventSource = OriginalEventSource
     for (const restore of restoreSrc) restore()
+    restoreNavigation()
     restoreUploadHook()
   }
 }
